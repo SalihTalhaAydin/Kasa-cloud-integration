@@ -256,7 +256,7 @@ async def async_setup_entry(
                 hass, local_wrappers, credentials,
             )
             await local_discovery.async_start()
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             _LOGGER.warning(
                 "Failed to start local discovery"
             )
@@ -335,7 +335,7 @@ async def _async_update_listener(
             await discovery.async_start()
             entry.runtime_data.local_discovery = discovery
             _LOGGER.info("Kasa Cloud: local control enabled")
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             _LOGGER.warning(
                 "Failed to start local discovery"
             )
