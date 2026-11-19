@@ -18,6 +18,10 @@ _LOGGER = logging.getLogger(__name__)
 # Discovery can be flaky — retry up to this many times
 DISCOVERY_RETRIES = 3
 DISCOVERY_RETRY_DELAY = 5  # seconds between retries
+# Hard wall-clock cap for the first scan, so a slow or blocked broadcast
+# can never hold integration setup hostage.
+INITIAL_DISCOVERY_BUDGET = 20  # seconds
+DISCOVERY_PASS_BUDGET = 45  # seconds
 
 
 class LocalDeviceDiscovery:
@@ -47,13 +51,40 @@ class LocalDeviceDiscovery:
         self._known_ips: dict[str, str] = {}  # MAC -> IP
 
     async def async_start(self) -> None:
-        """Run initial discovery and start periodic timer."""
-        await self._async_discover()
+        """Start the periodic timer, then scan in the background.
+
+        The first scan must never block or fail integration setup. Local
+        control is an optimization on top of the cloud path, so a slow,
+        failed or cancelled scan simply means devices keep using the cloud
+        until the next pass instead of taking every entity down.
+        """
         self._cancel_timer = async_track_time_interval(
             self._hass,
             self._async_discover_callback,
             timedelta(seconds=LOCAL_DISCOVERY_INTERVAL),
         )
+        self._hass.async_create_task(self._async_initial_discover())
+
+    async def _async_initial_discover(self) -> None:
+        """First scan, time-boxed and failure-tolerant."""
+        try:
+            await asyncio.wait_for(
+                self._async_discover(),
+                timeout=INITIAL_DISCOVERY_BUDGET,
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.info(
+                "Initial local discovery exceeded %ss; devices stay on "
+                "cloud until the next pass",
+                INITIAL_DISCOVERY_BUDGET,
+            )
+        except asyncio.CancelledError:
+            _LOGGER.info(
+                "Initial local discovery cancelled; devices stay on cloud "
+                "until the next pass"
+            )
+        except Exception:
+            _LOGGER.warning("Initial local discovery failed", exc_info=True)
 
     @callback
     def async_stop(self) -> None:
@@ -64,7 +95,15 @@ class LocalDeviceDiscovery:
 
     async def _async_discover_callback(self, _now=None) -> None:
         """Timer callback wrapper."""
-        await self._async_discover()
+        try:
+            await asyncio.wait_for(
+                self._async_discover(),
+                timeout=DISCOVERY_PASS_BUDGET,
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.debug("Scheduled local discovery pass timed out")
+        except asyncio.CancelledError:
+            _LOGGER.debug("Scheduled local discovery pass cancelled")
 
     async def _async_discover(self) -> None:
         """Run python-kasa discovery with retries and direct IP fallback."""
